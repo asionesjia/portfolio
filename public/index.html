@@ -148,6 +148,8 @@ html:not(.js) .notes section { grid-area: auto; }
       pointer-events: none;
     }
     .place { display: block; }
+    :is(h1, nav) a, .notes section { will-change: opacity, transform; }
+    .place::after { will-change: transform; }
   }
 }
 .place {
@@ -395,6 +397,7 @@ function route(from, to) {
 const TAU = Math.PI * 2;
 const canvas = document.querySelector("canvas");
 const ctx = canvas.getContext("2d", { colorSpace: "display-p3" });
+const touch = matchMedia("(hover: none)");
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 const links = [...document.querySelectorAll("h1 a, nav a")];
 const KEYS = [["x", "vx"], ["y", "vy"], ["w", "vw"], ["h", "vh"]];
@@ -414,6 +417,11 @@ let current = "";
 // The work the marks rest on, and the arrangement they are pulled towards on either side of it.
 let rest = { at: 0, marks: null };
 let sides = {};
+// Every work arranged to follow on from the one before it, so scrolling through them all needs no new routes.
+let chain = {};
+let nears = [];
+let spot = 0;
+let chasing = 0;
 let pulling = false;
 let scrolledAt = -1000;
 let goal = scenes.asiones.marks;
@@ -505,6 +513,7 @@ function run() {
 
 function release() {
   pulling = false;
+  nears = [];
   for (const element of [...sections, ...links]) element.removeAttribute("style");
 }
 
@@ -518,6 +527,8 @@ function show(name) {
   else goal = settled ? side(at - rest.at) : route(marks, scenes[name].marks);
   rest = { at, marks: goal };
   sides = {};
+  chain = { [at]: goal };
+  spot = at;
   deck.scrollTop = rest.at * STEP;
   place.style.setProperty("--at", rest.at);
   if (still.matches) {
@@ -531,12 +542,23 @@ function show(name) {
   run();
 }
 
-const side = (by) => (sides[by] ??= route(rest.marks, scenes[names[rest.at + by]].marks));
+const next = (at, by) => (chain[at + by] ??= route(chain[at], scenes[names[at + by]].marks));
+const side = (by) => (Math.abs(by) === 1 ? next(rest.at, by) : (sides[by] ??= route(rest.marks, scenes[names[rest.at + by]].marks)));
 
 // Finding a route can take longer than a frame, so the ways out of a work are found while it rests.
 function prepare() {
-  const mine = sides;
-  names.forEach((_, i) => setTimeout(() => mine === sides && i !== rest.at && side(i - rest.at), 40 * (i + 1)));
+  const mine = chain;
+  const { at } = rest;
+  const jobs = [];
+  for (let i = at; i < names.length - 1; i++) if (!chain[i + 1]) jobs.push(() => next(i, 1));
+  for (let i = at; i > 0; i--) if (!chain[i - 1]) jobs.push(() => next(i, -1));
+  if (!touch.matches) names.forEach((_, i) => Math.abs(i - at) > 1 && jobs.push(() => side(i - at)));
+  const work = () => {
+    if (mine !== chain || at !== rest.at || pulling || !jobs.length) return;
+    jobs.shift()();
+    setTimeout(work, 30);
+  };
+  setTimeout(work, 30);
 }
 
 const between = (from, to, t) => from + (to - from) * t;
@@ -544,9 +566,30 @@ const between = (from, to, t) => from + (to - from) * t;
 // Slow to leave a work and slow to arrive at the next, so each one holds on a little.
 const hold = (t) => t * t * (3 - 2 * t);
 
+const scrolled = () => Math.min(Math.max(deck.scrollTop / STEP, 0), names.length - 1);
+
+// A phone reports the scroll position in uneven steps, some frames none and then two at once, so the page glides after it.
+function chase(now, before) {
+  const to = scrolled();
+  spot += (to - spot) * (1 - Math.exp(-Math.min(now - before, 50) / 35));
+  const there = Math.abs(to - spot) < 0.002;
+  if (there) spot = to;
+  follow();
+  chasing = there ? 0 : requestAnimationFrame((later) => chase(later, now));
+}
+
+function onScroll() {
+  if (touch.matches && !still.matches) {
+    chasing ||= requestAnimationFrame((now) => chase(now, now - 16));
+    return;
+  }
+  spot = scrolled();
+  follow();
+}
+
 function follow() {
   if (deck.classList.contains("flow")) return;
-  const at = Math.min(Math.max(deck.scrollTop / STEP, 0), names.length - 1);
+  const at = spot;
   if (!pulling && Math.abs(at - rest.at) < 0.01) return;
   scrolledAt = performance.now();
   if (still.matches) return show(names[Math.round(at)]);
@@ -571,6 +614,8 @@ function follow() {
     goal = blend;
     names.forEach((_, i) => {
       const near = 1 - hold(Math.min(Math.abs(at - i), 1));
+      if (near === 0 && nears[i] === 0) return;
+      nears[i] = near;
       links[i].style.setProperty("--on", near.toFixed(3));
       links[i].style.setProperty("--shift", (i - at).toFixed(3));
       links[i].style.transition = "none";
@@ -630,7 +675,7 @@ names.forEach((_, i) => {
   track.append(stop);
 });
 track.style.setProperty("--length", (names.length - 1) * STEP + "px");
-deck.addEventListener("scroll", follow, { passive: true });
+deck.addEventListener("scroll", onScroll, { passive: true });
 
 // A click of a mouse wheel can be as short as 4px on a Mac, too little to reach the next work by itself.
 let clicked = 0;
