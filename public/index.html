@@ -29,6 +29,24 @@
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
 html { overscroll-behavior: none; }
+
+/* The page stays still while an invisible track scrolls behind it, with one place to rest for each work. */
+.js .deck {
+  height: 100svh;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scroll-snap-type: y mandatory;
+  scrollbar-width: none;
+}
+.js .deck::-webkit-scrollbar { display: none; }
+.js .track { position: relative; height: calc(100% + var(--length, 0px)); }
+.js .track main { position: sticky; top: 0; }
+.stop { position: absolute; width: 1px; height: 1px; scroll-snap-align: start; scroll-snap-stop: always; pointer-events: none; }
+.js .deck.flow { scroll-snap-type: none; }
+.js .flow .track { height: auto; }
+.js .flow main { position: static; }
+.flow .stop { display: none; }
+
 body {
   background: var(--paper);
   color: var(--ink);
@@ -62,11 +80,11 @@ h1 a, nav a {
   display: block;
   width: fit-content;
   font-weight: 600;
-  color: var(--quiet);
+  color: color-mix(in oklab, var(--ink) calc(var(--on, 0) * 100%), var(--quiet));
   text-decoration: none;
   -webkit-tap-highlight-color: transparent;
 }
-:is(h1, nav) a[aria-current] { color: var(--ink); }
+:is(h1, nav) a[aria-current] { --on: 1; }
 
 .field { grid-area: field; position: relative; }
 canvas {
@@ -129,6 +147,7 @@ html:not(.js) .notes section { grid-area: auto; }
 <script>document.documentElement.className = "js";</script>
 </head>
 <body>
+<div class="deck"><div class="track">
 <main>
   <h1><a href="#asiones" aria-current="true">Asiones Jia</a></h1>
 
@@ -194,6 +213,7 @@ html:not(.js) .notes section { grid-area: auto; }
     </section>
   </div>
 </main>
+</div></div>
 <script>
 (() => {
 "use strict";
@@ -328,7 +348,19 @@ const links = [...document.querySelectorAll("h1 a, nav a")];
 const KEYS = ["x", "y", "w", "h"];
 const REST = { vx: 0, vy: 0, vw: 0, vh: 0 };
 
+const deck = document.querySelector(".deck");
+const sections = [...document.querySelectorAll(".notes section")];
+const names = links.map((link) => link.hash.slice(1));
+// Without ids the browser cannot scroll to a section itself when a link such as #orsino is opened.
+for (const section of sections) section.removeAttribute("id");
+const STEP = 180;
+
 let current = "";
+// The work the marks rest on, and the arrangement they are pulled towards on either side of it.
+let rest = { at: 0, marks: null };
+let sides = {};
+let pulling = false;
+let scrolledAt = -1000;
 let goal = scenes.asiones.marks;
 let marks = goal.map((m) => ({ ...m, ...REST }));
 let delays = new Float64Array(COUNT);
@@ -398,43 +430,103 @@ function step(now) {
   frame = moving ? requestAnimationFrame(step) : 0;
 }
 
-function show(name) {
-  if (!scenes[name] || name === current) return;
+function select(name) {
   current = name;
   for (const link of links) {
     if (link.hash === "#" + name) link.setAttribute("aria-current", "true");
     else link.removeAttribute("aria-current");
   }
-  for (const section of document.querySelectorAll(".notes section")) {
-    section.classList.toggle("on", section.id === name);
-  }
+  sections.forEach((section, i) => section.classList.toggle("on", names[i] === name));
+}
+
+function run() {
+  if (frame) return;
+  last = performance.now();
+  frame = requestAnimationFrame(step);
+}
+
+function release() {
+  pulling = false;
+  for (const element of [...sections, ...links]) element.removeAttribute("style");
+}
+
+function show(name) {
+  if (!scenes[name] || (name === current && !pulling)) return;
+  release();
+  select(name);
+  goal = still.matches ? scenes[name].marks : route(marks, scenes[name].marks);
+  rest = { at: names.indexOf(name), marks: goal };
+  sides = {};
+  deck.scrollTop = rest.at * STEP;
   if (still.matches) {
-    goal = scenes[name].marks;
     marks = goal.map((m) => ({ ...m, ...REST }));
     draw();
     return;
   }
-  goal = route(marks, scenes[name].marks);
   // The change spreads outwards from the red mark.
   delays = goal.map((m) => Math.hypot(m.x - goal[0].x, m.y - goal[0].y) * 0.5);
   changedAt = performance.now();
-  if (!frame) {
-    last = changedAt;
-    frame = requestAnimationFrame(step);
+  run();
+}
+
+const side = (by) => (sides[by] ??= route(rest.marks, scenes[names[rest.at + by]].marks));
+const between = (from, to, t) => from + (to - from) * t;
+
+// Slow to leave a work and slow to arrive at the next, so each one holds on a little.
+const hold = (t) => t * t * (3 - 2 * t);
+
+function follow() {
+  if (deck.classList.contains("flow")) return;
+  const at = Math.min(Math.max(deck.scrollTop / STEP, 0), names.length - 1);
+  if (!pulling && Math.abs(at - rest.at) < 0.01) return;
+  scrolledAt = performance.now();
+  if (still.matches) return show(names[Math.round(at)]);
+  pulling = true;
+  while (Math.abs(at - rest.at) >= 1) {
+    const by = Math.sign(at - rest.at);
+    rest = { at: rest.at + by, marks: side(by) };
+    sides = {};
   }
+  const gap = at - rest.at;
+  const nearest = names[Math.round(at)];
+  if (nearest !== current) select(nearest);
+  delays = new Float64Array(COUNT);
+  if (Math.abs(gap) < 0.01) {
+    goal = rest.marks;
+    release();
+  } else {
+    const to = side(Math.sign(gap));
+    const t = hold(Math.abs(gap));
+    goal = rest.marks.map((m, i) => ({ x: between(m.x, to[i].x, t), y: between(m.y, to[i].y, t), w: between(m.w, to[i].w, t), h: between(m.h, to[i].h, t) }));
+    names.forEach((_, i) => {
+      const near = 1 - hold(Math.min(Math.abs(at - i), 1));
+      links[i].style.setProperty("--on", near.toFixed(3));
+      const { style } = sections[i];
+      style.transition = "none";
+      style.visibility = near > 0.5 ? "visible" : "hidden";
+      style.opacity = Math.max(near * 2 - 1, 0).toFixed(3);
+      style.transform = `translateY(${((i - at) * 28).toFixed(1)}px)`;
+    });
+  }
+  run();
+  remember();
 }
 
 let settled;
+function remember() {
+  clearTimeout(settled);
+  settled = setTimeout(() => history.replaceState(null, "", current === "asiones" ? location.pathname : "#" + current), 300);
+}
+
 function go(name) {
   show(name);
-  clearTimeout(settled);
-  settled = setTimeout(() => history.replaceState(null, "", name === "asiones" ? location.pathname : "#" + name), 300);
+  remember();
 }
 
 for (const link of links) {
   const name = link.hash.slice(1);
   link.addEventListener("pointerenter", (e) => {
-    if (e.pointerType === "mouse") go(name);
+    if (e.pointerType === "mouse" && performance.now() - scrolledAt > 150) go(name);
   });
   link.addEventListener("focus", () => link.matches(":focus-visible") && show(name));
   link.addEventListener("click", (e) => {
@@ -457,53 +549,35 @@ canvas.addEventListener("click", () => {
   links[(at + 1) % links.length].click();
 });
 
-const fits = () => document.documentElement.scrollHeight <= innerHeight + 1;
-function move(by) {
-  const next = links[links.findIndex((link) => link.hash === "#" + current) + by];
-  if (next) go(next.hash.slice(1));
-  return Boolean(next);
-}
+const track = deck.querySelector(".track");
+names.forEach((_, i) => {
+  const stop = document.createElement("i");
+  stop.className = "stop";
+  stop.style.top = i * STEP + "px";
+  track.append(stop);
+});
+track.style.setProperty("--length", (names.length - 1) * STEP + "px");
+deck.addEventListener("scroll", follow, { passive: true });
 
-// One push of the trackpad is one step: what follows it is momentum, until it speeds up again or goes on for long.
-const wheel = { at: 0, sum: 0, size: 0, low: 0, stepped: 0, held: false };
-addEventListener("wheel", (e) => {
-  if (e.ctrlKey || !fits() || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+// A click of a mouse wheel can be as short as 4px on a Mac, too little to reach the next work by itself.
+let clicked = 0;
+let aim = 0;
+deck.addEventListener("wheel", (e) => {
+  const size = Math.abs(e.deltaY);
+  const click = e.deltaMode === 1 || (size > 0 && size % 1 !== 0 && (size / 4.000244140625) % 1 < 1e-6);
+  if (!click || e.ctrlKey || deck.classList.contains("flow")) return;
   e.preventDefault();
-  const now = performance.now();
-  const by = Math.sign(e.deltaY);
-  const size = Math.abs(e.deltaY) * (e.deltaMode ? 40 : 1);
-  const notch = size >= 100 && size === wheel.size;
-  if (now - wheel.at > 160 || by !== Math.sign(wheel.sum || by) || notch) Object.assign(wheel, { sum: 0, held: false });
-  if (wheel.held && size > wheel.low * 1.6 + 8) Object.assign(wheel, { sum: 0, held: false });
-  wheel.low = Math.min(wheel.held ? wheel.low : Infinity, size);
-  wheel.sum += by * size;
-  wheel.at = now;
-  wheel.size = size;
-  if (Math.abs(wheel.sum) < (wheel.held ? 400 : 30) || now - wheel.stepped < (wheel.held ? 450 : 90)) return;
-  move(by);
-  Object.assign(wheel, { sum: by, stepped: now, held: true, low: size });
-}, { passive: false });
-
-let from = null;
-addEventListener("touchstart", (e) => {
-  from = e.touches.length === 1 && fits() ? { x: e.touches[0].clientX, y: e.touches[0].clientY, need: 36 } : null;
-}, { passive: true });
-addEventListener("touchmove", (e) => {
-  if (!from || e.touches.length > 1) return;
-  const { clientX, clientY } = e.touches[0];
-  const pulled = from.y - clientY;
-  if (Math.abs(pulled) <= Math.abs(from.x - clientX)) return;
-  const by = Math.sign(pulled);
-  const at = links.findIndex((link) => link.hash === "#" + current);
-  if (links[at + by] && e.cancelable) e.preventDefault();
-  if (Math.abs(pulled) < from.need) return;
-  move(by);
-  from = { x: clientX, y: clientY, need: 80 };
+  if (e.timeStamp - clicked < 120) return;
+  if (e.timeStamp - clicked > 500) aim = names.indexOf(current);
+  clicked = e.timeStamp;
+  aim = Math.min(Math.max(aim + Math.sign(e.deltaY), 0), names.length - 1);
+  deck.scrollTo({ top: aim * STEP, behavior: "smooth" });
 }, { passive: false });
 
 addEventListener("hashchange", () => show(location.hash.slice(1) || "asiones"));
 
 new ResizeObserver(() => {
+  deck.classList.toggle("flow", deck.querySelector("main").offsetHeight > deck.clientHeight + 1);
   const ratio = devicePixelRatio;
   canvas.width = Math.round(canvas.clientWidth * ratio);
   canvas.height = Math.round(canvas.clientHeight * ratio);
