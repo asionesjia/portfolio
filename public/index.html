@@ -352,37 +352,43 @@ for (const scene of Object.values(scenes)) {
   [scene.marks[0], scene.marks[scene.one]] = [scene.marks[scene.one], scene.marks[0]];
 }
 
-const distance = (a, b) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2;
-
 // Grey marks are interchangeable, so each takes a nearby place and the paths do not cross.
+const costs = new Float64Array(COUNT * COUNT);
 function route(from, to) {
-  const order = [0];
-  const free = new Set(to.keys());
-  free.delete(0);
-  for (let i = 1; i < from.length; i++) {
-    let best = -1;
+  for (let i = 1; i < COUNT; i++) {
+    const { x, y } = from[i];
+    for (let j = 1; j < COUNT; j++) costs[i * COUNT + j] = (x - to[j].x) ** 2 + (y - to[j].y) ** 2;
+  }
+  const order = new Uint8Array(COUNT);
+  const taken = new Uint8Array(COUNT);
+  for (let i = 1; i < COUNT; i++) {
+    let best = 0;
     let least = Infinity;
-    for (const j of free) {
-      const d = distance(from[i], to[j]);
-      if (d < least) [least, best] = [d, j];
+    for (let j = 1; j < COUNT; j++) {
+      const d = costs[i * COUNT + j];
+      if (d < least && !taken[j]) [least, best] = [d, j];
     }
-    order.push(best);
-    free.delete(best);
+    order[i] = best;
+    taken[best] = 1;
   }
   for (let pass = 0, better = true; better && pass < 20; pass++) {
     better = false;
-    for (let a = 1; a < order.length; a++) {
-      for (let b = a + 1; b < order.length; b++) {
-        const now = distance(from[a], to[order[a]]) + distance(from[b], to[order[b]]);
-        const swapped = distance(from[a], to[order[b]]) + distance(from[b], to[order[a]]);
-        if (swapped < now - 1e-6) {
-          [order[a], order[b]] = [order[b], order[a]];
+    for (let a = 1; a < COUNT; a++) {
+      const rowA = a * COUNT;
+      let toA = order[a];
+      for (let b = a + 1; b < COUNT; b++) {
+        const rowB = b * COUNT;
+        const toB = order[b];
+        if (costs[rowA + toB] + costs[rowB + toA] < costs[rowA + toA] + costs[rowB + toB] - 1e-6) {
+          order[a] = toB;
+          order[b] = toA;
+          toA = toB;
           better = true;
         }
       }
     }
   }
-  return order.map((j) => to[j]);
+  return Array.from(order, (j) => to[j]);
 }
 
 const TAU = Math.PI * 2;
@@ -390,7 +396,7 @@ const canvas = document.querySelector("canvas");
 const ctx = canvas.getContext("2d", { colorSpace: "display-p3" });
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 const links = [...document.querySelectorAll("h1 a, nav a")];
-const KEYS = ["x", "y", "w", "h"];
+const KEYS = [["x", "vx"], ["y", "vy"], ["w", "vw"], ["h", "vh"]];
 const REST = { vx: 0, vy: 0, vw: 0, vh: 0 };
 
 const deck = document.querySelector(".deck");
@@ -411,7 +417,9 @@ let pulling = false;
 let scrolledAt = -1000;
 let goal = scenes.asiones.marks;
 let marks = goal.map((m) => ({ ...m, ...REST }));
-let delays = new Float64Array(COUNT);
+const delays = new Float64Array(COUNT);
+const blend = goal.map((m) => ({ ...m }));
+let colors;
 let lit = still.matches ? 1 : 0;
 let changedAt = 0;
 let last = 0;
@@ -419,14 +427,13 @@ let frame = 0;
 
 function draw() {
   const { width, height } = canvas;
-  const style = getComputedStyle(document.documentElement);
-  const probe = getComputedStyle(canvas);
+  colors ??= [getComputedStyle(canvas).color, getComputedStyle(document.documentElement).getPropertyValue("--one").trim()];
   const scale = Math.min(width / 95.2, height / 90);
   ctx.clearRect(0, 0, width, height);
   ctx.save();
   ctx.translate(47.6 * scale, height / 2);
   ctx.scale(scale, scale);
-  ctx.fillStyle = probe.color;
+  ctx.fillStyle = colors[0];
   ctx.beginPath();
   for (let i = 1; i < COUNT; i++) shape(marks[i]);
   ctx.fill();
@@ -434,7 +441,7 @@ function draw() {
   shape(marks[0]);
   if (lit < 1) ctx.fill();
   ctx.globalAlpha = lit;
-  ctx.fillStyle = style.getPropertyValue("--one").trim();
+  ctx.fillStyle = colors[1];
   ctx.fill();
   ctx.restore();
 }
@@ -464,8 +471,7 @@ function step(now) {
         moving = true;
         continue;
       }
-      for (const k of KEYS) {
-        const v = "v" + k;
+      for (const [k, v] of KEYS) {
         const gap = goal[i][k] - m[k];
         m[v] += (gap * 320 - m[v] * 32) * dt;
         m[k] += m[v] * dt;
@@ -473,7 +479,10 @@ function step(now) {
       }
     }
   }
-  if (!moving) marks.forEach((m, i) => Object.assign(m, goal[i], REST));
+  if (!moving) {
+    marks.forEach((m, i) => Object.assign(m, goal[i], REST));
+    if (!pulling) prepare();
+  }
   draw();
   frame = moving ? requestAnimationFrame(step) : 0;
 }
@@ -500,10 +509,13 @@ function release() {
 
 function show(name) {
   if (!scenes[name] || (name === current && !pulling)) return;
+  const at = names.indexOf(name);
+  const settled = !frame && !pulling && rest.marks;
   release();
   select(name);
-  goal = still.matches ? scenes[name].marks : route(marks, scenes[name].marks);
-  rest = { at: names.indexOf(name), marks: goal };
+  if (still.matches) goal = scenes[name].marks;
+  else goal = settled ? side(at - rest.at) : route(marks, scenes[name].marks);
+  rest = { at, marks: goal };
   sides = {};
   deck.scrollTop = rest.at * STEP;
   place.style.setProperty("--at", rest.at);
@@ -513,12 +525,19 @@ function show(name) {
     return;
   }
   // The change spreads outwards from the red mark.
-  delays = goal.map((m) => Math.hypot(m.x - goal[0].x, m.y - goal[0].y) * 0.5);
+  goal.forEach((m, i) => (delays[i] = Math.hypot(m.x - goal[0].x, m.y - goal[0].y) * 0.5));
   changedAt = performance.now();
   run();
 }
 
 const side = (by) => (sides[by] ??= route(rest.marks, scenes[names[rest.at + by]].marks));
+
+// Finding a route can take longer than a frame, so the ways out of a work are found while it rests.
+function prepare() {
+  const mine = sides;
+  names.forEach((_, i) => setTimeout(() => mine === sides && i !== rest.at && side(i - rest.at), 40 * (i + 1)));
+}
+
 const between = (from, to, t) => from + (to - from) * t;
 
 // Slow to leave a work and slow to arrive at the next, so each one holds on a little.
@@ -540,14 +559,15 @@ function follow() {
   place.style.setProperty("--at", at.toFixed(3));
   const nearest = names[Math.round(at)];
   if (nearest !== current) select(nearest);
-  delays = new Float64Array(COUNT);
+  delays.fill(0);
   if (Math.abs(gap) < 0.01) {
     goal = rest.marks;
     release();
   } else {
     const to = side(Math.sign(gap));
     const t = hold(Math.abs(gap));
-    goal = rest.marks.map((m, i) => ({ x: between(m.x, to[i].x, t), y: between(m.y, to[i].y, t), w: between(m.w, to[i].w, t), h: between(m.h, to[i].h, t) }));
+    for (let i = 0; i < COUNT; i++) for (const [k] of KEYS) blend[i][k] = between(rest.marks[i][k], to[i][k], t);
+    goal = blend;
     names.forEach((_, i) => {
       const near = 1 - hold(Math.min(Math.abs(at - i), 1));
       links[i].style.setProperty("--on", near.toFixed(3));
@@ -636,7 +656,10 @@ new ResizeObserver(() => {
   canvas.height = Math.round(canvas.clientHeight * ratio);
   draw();
 }).observe(canvas);
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+  colors = null;
+  draw();
+});
 
 const start = location.hash.slice(1);
 show(scenes[start] ? start : "asiones");
