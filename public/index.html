@@ -28,6 +28,7 @@
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
+html { overscroll-behavior: none; }
 body {
   background: var(--paper);
   color: var(--ink);
@@ -63,7 +64,6 @@ h1 a, nav a {
   font-weight: 600;
   color: var(--quiet);
   text-decoration: none;
-  transition: color 0.25s;
   -webkit-tap-highlight-color: transparent;
 }
 :is(h1, nav) a[aria-current] { color: var(--ink); }
@@ -83,9 +83,9 @@ canvas {
   align-self: end;
   display: grid;
   gap: 12px;
-  transition: opacity 0.25s 0.1s, visibility 0s 0.1s;
+  transition: opacity 0.12s;
 }
-.js .notes section:not(.on) { opacity: 0; visibility: hidden; transition: opacity 0.1s, visibility 0s 0.1s; }
+.js .notes section:not(.on) { opacity: 0; visibility: hidden; transition: none; }
 
 dl div { display: grid; grid-template-columns: 5.6em 1fr; }
 dt { color: var(--quiet); font-variant-numeric: tabular-nums; }
@@ -97,9 +97,14 @@ a:focus-visible { outline: 2px solid var(--one); outline-offset: 4px; border-rad
 
 html:not(.js) .notes section { grid-area: auto; }
 
-@media (max-width: 599px) {
+@media (min-width: 600px) and (max-aspect-ratio: 4/5) {
+  :root { --large: clamp(34px, min(8vw, 5svh), 92px); }
+  main { grid-template: "name name" auto "field field" minmax(0, 1fr) "nav notes" auto / 1fr 1fr; }
+}
+
+@media (max-width: 599px) and (max-aspect-ratio: 1/1) {
   main {
-    grid-template: "name" auto "field" minmax(120px, 1fr) "notes" auto "nav" auto / 100%;
+    grid-template: "name" auto "field" minmax(80px, 1fr) "notes" auto "nav" auto / 100%;
     row-gap: 24px;
   }
   .notes section { align-self: start; }
@@ -108,9 +113,11 @@ html:not(.js) .notes section { grid-area: auto; }
 
 @media (max-width: 374px) {
   :root { --large: 28px; }
+  body { font-size: 15px; }
 }
 
-@media (min-width: 600px) and (max-height: 480px) {
+@media (min-aspect-ratio: 1/1) and (max-height: 480px) {
+  :root { --large: clamp(28px, 9.6svh, 40px); }
   body { font-size: 14px; }
   main { row-gap: 20px; }
 }
@@ -380,7 +387,7 @@ function step(now) {
       for (const k of KEYS) {
         const v = "v" + k;
         const gap = goal[i][k] - m[k];
-        m[v] += (gap * 150 - m[v] * 23) * dt;
+        m[v] += (gap * 320 - m[v] * 32) * dt;
         m[k] += m[v] * dt;
         if (Math.abs(gap) > 0.01 || Math.abs(m[v]) > 0.05) moving = true;
       }
@@ -409,7 +416,7 @@ function show(name) {
   }
   goal = route(marks, scenes[name].marks);
   // The change spreads outwards from the red mark.
-  delays = goal.map((m) => Math.hypot(m.x - goal[0].x, m.y - goal[0].y) * 1.6);
+  delays = goal.map((m) => Math.hypot(m.x - goal[0].x, m.y - goal[0].y) * 0.5);
   changedAt = performance.now();
   if (!frame) {
     last = changedAt;
@@ -417,22 +424,23 @@ function show(name) {
   }
 }
 
-let dwell;
+let settled;
+function go(name) {
+  show(name);
+  clearTimeout(settled);
+  settled = setTimeout(() => history.replaceState(null, "", name === "asiones" ? location.pathname : "#" + name), 300);
+}
+
 for (const link of links) {
   const name = link.hash.slice(1);
   link.addEventListener("pointerenter", (e) => {
-    if (e.pointerType !== "mouse") return;
-    clearTimeout(dwell);
-    dwell = setTimeout(show, 70, name);
+    if (e.pointerType === "mouse") go(name);
   });
-  link.addEventListener("pointerleave", () => clearTimeout(dwell));
   link.addEventListener("focus", () => link.matches(":focus-visible") && show(name));
   link.addEventListener("click", (e) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey) return;
     e.preventDefault();
-    clearTimeout(dwell);
-    history.replaceState(null, "", name === "asiones" ? location.pathname : link.hash);
-    show(name);
+    go(name);
   });
 }
 document.querySelector("main").addEventListener("keydown", (e) => {
@@ -448,6 +456,51 @@ canvas.addEventListener("click", () => {
   const at = links.findIndex((link) => link.hash === "#" + current);
   links[(at + 1) % links.length].click();
 });
+
+const fits = () => document.documentElement.scrollHeight <= innerHeight + 1;
+function move(by) {
+  const next = links[links.findIndex((link) => link.hash === "#" + current) + by];
+  if (next) go(next.hash.slice(1));
+  return Boolean(next);
+}
+
+// One push of the trackpad is one step: what follows it is momentum, until it speeds up again or goes on for long.
+const wheel = { at: 0, sum: 0, size: 0, low: 0, stepped: 0, held: false };
+addEventListener("wheel", (e) => {
+  if (e.ctrlKey || !fits() || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+  e.preventDefault();
+  const now = performance.now();
+  const by = Math.sign(e.deltaY);
+  const size = Math.abs(e.deltaY) * (e.deltaMode ? 40 : 1);
+  const notch = size >= 100 && size === wheel.size;
+  if (now - wheel.at > 160 || by !== Math.sign(wheel.sum || by) || notch) Object.assign(wheel, { sum: 0, held: false });
+  if (wheel.held && size > wheel.low * 1.6 + 8) Object.assign(wheel, { sum: 0, held: false });
+  wheel.low = Math.min(wheel.held ? wheel.low : Infinity, size);
+  wheel.sum += by * size;
+  wheel.at = now;
+  wheel.size = size;
+  if (Math.abs(wheel.sum) < (wheel.held ? 400 : 30) || now - wheel.stepped < (wheel.held ? 450 : 90)) return;
+  move(by);
+  Object.assign(wheel, { sum: by, stepped: now, held: true, low: size });
+}, { passive: false });
+
+let from = null;
+addEventListener("touchstart", (e) => {
+  from = e.touches.length === 1 && fits() ? { x: e.touches[0].clientX, y: e.touches[0].clientY, need: 36 } : null;
+}, { passive: true });
+addEventListener("touchmove", (e) => {
+  if (!from || e.touches.length > 1) return;
+  const { clientX, clientY } = e.touches[0];
+  const pulled = from.y - clientY;
+  if (Math.abs(pulled) <= Math.abs(from.x - clientX)) return;
+  const by = Math.sign(pulled);
+  const at = links.findIndex((link) => link.hash === "#" + current);
+  if (links[at + by] && e.cancelable) e.preventDefault();
+  if (Math.abs(pulled) < from.need) return;
+  move(by);
+  from = { x: clientX, y: clientY, need: 80 };
+}, { passive: false });
+
 addEventListener("hashchange", () => show(location.hash.slice(1) || "asiones"));
 
 new ResizeObserver(() => {
